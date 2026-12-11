@@ -45,7 +45,7 @@ class Razorpay_Payments_Helper_Data extends Mage_Core_Helper_Abstract
         return Mage::getStoreConfigFlag(self::CONFIG_PATH_RAZORPAY_ENABLED);
     }
 
-    protected function verifyOrderAmount($razorpayOrderId, $order)
+    public function verifyOrderAmount($razorpayOrderId, $order)
     {
         $url = $this->getRelativeUrl('order') . '/' . $razorpayOrderId;
 

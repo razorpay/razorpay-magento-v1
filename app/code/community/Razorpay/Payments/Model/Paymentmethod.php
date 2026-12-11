@@ -84,6 +84,23 @@ class Razorpay_Payments_Model_Paymentmethod extends Mage_Payment_Model_Method_Ab
             (empty($requestFields[self::RAZORPAY_PAYMENT_ID]) === false))
         {
             $amount = $order->getBaseGrandTotal();
+
+            // STRIX-14454: only a freshly placed order expects this callback.
+            // Without this a replay can resurrect an already-fulfilled or
+            // administratively-closed order.
+            $fulfillableStates = array(
+                Mage_Sales_Model_Order::STATE_NEW,
+                Mage_Sales_Model_Order::STATE_PENDING_PAYMENT,
+            );
+
+            if (!in_array($order->getState(), $fulfillableStates, true))
+            {
+                $this->updateOrderFailed($order, 'Razorpay callback rejected: order '
+                    . $orderId . ' is in state ' . $order->getState()
+                    . ', which does not expect a payment callback.');
+
+                return false;
+            }
             $currencyAmount = $order->getGrandTotal();
 
             $success = true;
@@ -99,6 +116,15 @@ class Razorpay_Payments_Model_Paymentmethod extends Mage_Payment_Model_Method_Ab
                 $success = false;
 
                 $errorMessage = 'Payment to Razorpay Failed. ' .  $e->getMessage();
+            }
+
+            // STRIX-14454: the HMAC proves the payment belongs to the Razorpay
+            // order held in session -- NOT that it belongs to the Magento order
+            // in LastRealOrderId. Bind the two before fulfilling, or a cheap
+            // order's signature can settle an expensive one.
+            if ($success === true)
+            {
+                $success = $this->verifyOrderBinding($order, $requestFields, $errorMessage);
             }
 
             if ($success === true)
@@ -149,6 +175,61 @@ class Razorpay_Payments_Model_Paymentmethod extends Mage_Payment_Model_Method_Ab
         if ($verified === false)
         {
             throw new Exception('Signature verification failed');
+        }
+    }
+
+    /**
+     * STRIX-14454: confirm the Razorpay order whose signature was verified
+     * actually belongs to the Magento order being fulfilled.
+     *
+     * Checks, fail-closed:
+     *   1. the callback's razorpay_order_id matches the server-held one;
+     *   2. Razorpay's own record of that order matches this order's amount,
+     *      currency and receipt.
+     *
+     * @param Mage_Sales_Model_Order $order
+     * @param array $requestFields
+     * @param string $errorMessage set on failure
+     * @return bool
+     */
+    protected function verifyOrderBinding($order, $requestFields, &$errorMessage)
+    {
+        try
+        {
+            $razorpayOrderId = Mage::getSingleton('core/session')->getRazorpayOrderID();
+
+            if (empty($razorpayOrderId) === true)
+            {
+                $errorMessage = 'Razorpay order reference missing from session.';
+
+                return false;
+            }
+
+            if ((empty($requestFields[self::RAZORPAY_ORDER_ID]) === false) and
+                ($this->hash_equals($requestFields[self::RAZORPAY_ORDER_ID], $razorpayOrderId) === false))
+            {
+                $errorMessage = 'Razorpay order id in the callback does not match the session.';
+
+                return false;
+            }
+
+            $helper = Mage::helper('razorpay_payments');
+
+            if ($helper->verifyOrderAmount($razorpayOrderId, $order) !== true)
+            {
+                $errorMessage = 'Razorpay order does not match the Magento order being fulfilled.';
+
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception $e)
+        {
+            $errorMessage = 'Unable to verify the Razorpay order for this Magento order. '
+                . $e->getMessage();
+
+            return false;
         }
     }
 
